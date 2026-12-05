@@ -362,7 +362,7 @@ const cd = ms => { const s = Math.max(0, Math.floor(ms / 1000)); return { d: Mat
 // ===== Состояние =====
 const load = (k, def) => { try { return JSON.parse(localStorage.getItem(k)) || def; } catch (e) { return def; } };
 let movies = load(CACHE, []);
-let club = load(CCACHE, { bank: {}, draws: {}, days: {}, skips: {} });
+let club = load(CCACHE, { bank: {}, draws: {}, days: {}, skips: {}, rejected: {} });
 let me = null;
 try { me = localStorage.getItem(ME_KEY); } catch (e) {}
 if (!person(me)) me = null;
@@ -382,7 +382,7 @@ function setStatus(ok) {
   s.textContent = ok ? '' : '● Нет связи с базой';
   s.className = 'status ' + (ok ? 'on' : 'off');
 }
-const normClub = o => ({ bank: (o && o.bank) || {}, draws: (o && o.draws) || {}, days: (o && o.days) || {}, skips: (o && o.skips) || {} });
+const normClub = o => ({ bank: (o && o.bank) || {}, draws: (o && o.draws) || {}, days: (o && o.days) || {}, skips: (o && o.skips) || {}, rejected: (o && o.rejected) || {} });
 async function pull() {
   if (!DB || dragging) return;
   try {
@@ -400,6 +400,9 @@ async function guarded(fn, failText) {
 const write = async (path, method, body, failText) => !DB || guarded(() => api(path, method, body), failText);
 
 // ===== Банк идей =====
+// Для выбора нужны идеи минимум от двух участников; отклонённые на этой неделе идеи не берём
+const pool = W => unused().filter(x => !(club.rejected[W] && club.rejected[W][x.id]));
+const canDraw = W => { const p = pool(W); return p.length > 0 && new Set(p.map(x => x.owner)).size >= 2; };
 const unused = () => Object.entries(club.bank).filter(([, x]) => x && x.title && !x.used).map(([id, x]) => ({ id, ...x }));
 async function addIdea() {
   if (!me) { renderWho(); return; }
@@ -433,7 +436,8 @@ function info() {
 // Алгоритм: берём случайного участника, у которого есть фильмы в банке (кроме того, чей фильм был на прошлой неделе),
 // и случайный фильм из его идей. Если подходит только прошлый победитель, берём его.
 function computeDraw(W) {
-  const bank = unused(); if (!bank.length) return null;
+  if (!canDraw(W)) return null;
+  const bank = pool(W);
   const prev = Object.keys(club.draws).filter(k => k < W).sort().pop(), last = prev ? club.draws[prev].picker : null;
   const rnd = rng(hashStr(W + '|' + bank.map(x => x.id).sort().join(',')));
   let owners = [...new Set(bank.map(x => x.owner))].sort();
@@ -454,6 +458,21 @@ async function setSkip(W, on) {
   if (!(await write(`/weeks/club/skips/${W}`, on ? 'PUT' : 'DELETE', on ? true : undefined, 'Нет связи. Не удалось изменить'))) return;
   if (on) club.skips[W] = true; else delete club.skips[W];
   cache(); renderAll();
+}
+async function redraw() {
+  const I = info(); if (I.phase !== 'chosen') return;
+  const id = I.draw.ideaId;
+  if (!(await write(`/weeks/club/rejected/${I.W}/${id}`, 'PUT', true, 'Нет связи. Не получилось'))) return;
+  if (DB) {
+    try {
+      await api(`/weeks/club/draws/${I.W}`, 'DELETE');
+      await api('/movies/' + I.movieId, 'DELETE');
+      await api(`/weeks/club/bank/${id}`, 'PATCH', { used: null });
+    } catch (e) { setStatus(false); return; }
+  }
+  delete club.draws[I.W]; if (club.bank[id]) delete club.bank[id].used;
+  (club.rejected[I.W] = club.rejected[I.W] || {})[id] = true;
+  movies = movies.filter(m => m.id !== I.movieId); cache(); renderAll(); checkAuto();
 }
 // Автоматический выбор: срабатывает у первого, кто откроет приложение в субботу или воскресенье
 async function autoDraw() {
@@ -492,7 +511,7 @@ async function ensureMovie(I) {
 function checkAuto() {
   if (drawing) return;
   const I = info();
-  if (I.phase === 'draw' && unused().length > 0) autoDraw();
+  if (I.phase === 'draw' && canDraw(I.W)) autoDraw();
   else if (I.phase === 'chosen') { ensureMovie(I); ensurePoster(I); }
 }
 
@@ -604,8 +623,8 @@ function renderWeek() {
       <button class="primary" data-go="bank">Добавить идею</button>
       <button type="button" class="link skip" data-skip="${I.W}">Пропустить эти выходные</button>`;
   } else if (I.phase === 'draw') {
-    h += n === 0 ? '<p class="empty">В банке нет идей, выбирать пока не из чего. Как только добавите фильм, выбор произойдёт сам.</p><button class="primary" data-go="bank">Добавить идею</button>'
-                 : '<p class="deadline">Выбираем фильм…</p>';
+    h += canDraw(I.W) ? '<p class="deadline">Выбираем фильм…</p>'
+      : `<p class="empty">${n === 0 ? 'В банке нет идей.' : 'Пока идеи только от одного участника.'} Фильм выберется сам, как только идеи появятся минимум у двоих.</p><button class="primary" data-go="bank">Добавить идею</button>`;
   } else if (I.phase === 'skipped') {
     h += `<div class="skipcard">На этих выходных не смотрим.</div><button type="button" class="link skip" data-unskip="${I.W}">Вернуть эти выходные</button>`;
   } else {
@@ -615,7 +634,8 @@ function renderWeek() {
       <button type="button" data-day="sun" class="${club.days[I.W] === 'sun' ? 'on' : ''}">${shortDate(addDays(I.sat, 1))}</button></div>
       <div class="winner">${posterHtml(d)}<div><span class="tag">Смотрим</span><h3>${esc(d.title)}</h3><span>выбор: ${person(d.picker).name} · ${ruDate(I.viewIso)}</span></div></div>
       ${rateHtml(m, keep)}
-      <button type="button" class="link skip" data-poster="1">Не тот постер?</button>`;
+      <button type="button" class="link skip" data-poster="1">Не тот постер?</button>
+      <button type="button" class="link skip" data-redraw="1">Выбрать другой фильм</button>`;
   }
   $('#week').innerHTML = h;
 }
@@ -686,6 +706,7 @@ document.addEventListener('click', async e => {
     if (await rateMovie(b.dataset.rate, me, val)) toast('Оценка сохранена'); else b.disabled = false; return;
   }
   if (c('[data-poster]')) return changePoster();
+  if (c('[data-redraw]')) { if (confirm('Отменить этот фильм и выбрать другой? Поставленные оценки пропадут, а фильм вернётся в банк идей.')) redraw(); return; }
   if ((b = c('[data-edit]'))) { editing.add(b.dataset.edit); return renderAll(); }
   if ((b = c('[data-del]'))) { if (confirm('Удалить этот фильм из истории?')) removeMovie(b.dataset.del); }
 });
