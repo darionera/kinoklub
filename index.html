@@ -433,15 +433,18 @@ function info() {
   const phase = draw ? 'chosen' : club.skips[W] ? 'skipped' : now < sat ? 'pre' : 'draw';
   return { now, sat, W, view, viewIso: iso(view), draw, phase, movieId: draw ? `${W}_${draw.ideaId}` : null };
 }
-// Алгоритм: берём случайного участника, у которого есть фильмы в банке (кроме того, чей фильм был на прошлой неделе),
-// и случайный фильм из его идей. Если подходит только прошлый победитель, берём его.
+// Алгоритм: участники идут по кругу. Пока каждый из четверых не выбрал фильм, никто не повторяется
+// (исключаем тех, чей фильм был в последние 3 недели). Из подходящих берём случайного участника,
+// затем случайный фильм из его идей. Если у остальных нет идей, берём того, у кого они есть.
 function computeDraw(W) {
   if (!canDraw(W)) return null;
   const bank = pool(W);
-  const prev = Object.keys(club.draws).filter(k => k < W).sort().pop(), last = prev ? club.draws[prev].picker : null;
+  const past = Object.keys(club.draws).filter(k => k < W).sort().map(k => club.draws[k].picker);
   const rnd = rng(hashStr(W + '|' + bank.map(x => x.id).sort().join(',')));
-  let owners = [...new Set(bank.map(x => x.owner))].sort();
-  if (owners.length > 1) owners = owners.filter(o => o !== last);
+  const all = [...new Set(bank.map(x => x.owner))].sort();
+  let owners = all.filter(o => !past.slice(-(PEOPLE.length - 1)).includes(o));
+  if (!owners.length) owners = all.filter(o => o !== past[past.length - 1]);
+  if (!owners.length) owners = all;
   const owner = shuffleWith(owners, rnd)[0], mine = bank.filter(x => x.owner === owner).sort((x, y) => x.id.localeCompare(y.id));
   const pick = mine[Math.floor(rnd() * mine.length)];
   return { ideaId: pick.id, title: pick.title, picker: pick.owner };
